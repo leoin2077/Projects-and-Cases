@@ -115,6 +115,10 @@ body.in-detail header.site .subtitle{display:none}
 
 footer.site{padding:30px 0 50px;text-align:center;color:var(--faint);font-size:13px}
 
+/* ---------- Toast ---------- */
+.toast{position:fixed;left:50%;bottom:32px;transform:translate(-50%,16px);background:#1d1d1f;color:#fff;font-size:13.5px;line-height:1.45;padding:11px 20px;border-radius:999px;opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;z-index:300;max-width:88vw;text-align:center}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+
 /* ---------- Exported read-only mode ---------- */
 html.exported [data-editable]{display:none!important}
 </style>
@@ -128,6 +132,9 @@ html.exported [data-editable]{display:none!important}
     <div class="header-actions" data-editable>
       <button class="btn" id="btn-new">+ New Record</button>
       <button class="btn secondary" id="btn-export">Export for Clients</button>
+      <button class="btn secondary" id="btn-backup">Backup</button>
+      <button class="btn secondary" id="btn-restore">Restore</button>
+      <input type="file" id="f-restore" accept="application/json,.json" style="display:none"/>
     </div>
   </div>
 </header>
@@ -168,7 +175,12 @@ html.exported [data-editable]{display:none!important}
         <input type="text" id="f-tags" placeholder="localization, review, EN→ZH"/>
       </div>
       <div class="field">
-        <label class="head">Images</label>
+        <label class="head">Image links (kept small)</label>
+        <textarea id="f-imglink" rows="3" style="min-height:78px" placeholder="images/project-1.jpg&#10;https://example.com/photo.png"></textarea>
+        <span style="font-size:12.5px;color:var(--faint);line-height:1.4">One per line. Upload the files to your repo (e.g. an images folder) and reference them here, so the HTML stays tiny.</span>
+      </div>
+      <div class="field">
+        <label class="head">Or upload images (embedded in the file)</label>
         <label class="upload-box" for="f-images">Click to upload images (multiple allowed)<br><span style="font-size:13px;color:var(--faint)">or paste a screenshot with Ctrl+V / ⌘V</span></label>
         <input type="file" id="f-images" accept="image/*" multiple/>
         <div class="preview-strip" id="preview-strip"></div>
@@ -182,6 +194,7 @@ html.exported [data-editable]{display:none!important}
 </div>
 
 <div class="lightbox" id="lightbox"><img src="" alt=""/></div>
+<div class="toast" id="toast"></div>
 
 <script id="embedded-data" type="application/json"></script>
 <script>
@@ -228,6 +241,12 @@ function storeAll(){
     r.onsuccess = () => res(r.result); r.onerror = rej;
   });
 }
+function storeClear(){
+  return new Promise((res, rej) => {
+    const r = db.transaction('records','readwrite').objectStore('records').clear();
+    r.onsuccess = res; r.onerror = rej;
+  });
+}
 
 async function load(){
   if (READONLY){
@@ -271,8 +290,8 @@ function renderList(){
 function buildCard(rec){
   const el = document.createElement('article');
   el.className = 'card';
-  const imgs = rec.images || [];
-  const coverImg = imgs.length ? '<div class="cover"><img src="' + imgs[0].dataUrl + '" alt=""></div>' : '';
+  const imgs = (rec.images || []).map(im => im.src || im.dataUrl).filter(Boolean);
+  const coverImg = imgs.length ? '<div class="cover"><img src="' + imgs[0] + '" alt="" onerror="this.parentNode.style.display=\'none\'"></div>' : '';
   const excerpt = rec.desc ? '<p class="excerpt">' + esc(rec.desc.slice(0,90)) + (rec.desc.length > 90 ? '…' : '') + '</p>' : '';
 
   el.innerHTML =
@@ -319,7 +338,7 @@ function renderDetail(id){
     renderList();
     return;
   }
-  const imgs = rec.images || [];
+  const imgs = (rec.images || []).map(im => im.src || im.dataUrl).filter(Boolean);
   document.body.classList.add('in-detail');
   $('list-view').style.display = 'none';
 
@@ -342,10 +361,10 @@ function renderDetail(id){
         '<h1>' + esc(rec.title) + '</h1>' +
         ((rec.tags || []).length ? '<div class="tags">' + rec.tags.map(t => '<span class="tag">' + esc(t) + '</span>').join('') + '</div>' : '') +
       '</div>' +
-      (imgs.length ? '<div class="detail-hero"><img class="zoomable" src="' + imgs[0].dataUrl + '" alt=""></div>' : '') +
+      (imgs.length ? '<div class="detail-hero"><img class="zoomable" src="' + imgs[0] + '" alt="" onerror="this.parentNode.style.display=\'none\'"></div>' : '') +
       (rec.desc ? '<section class="detail-section"><h2 class="section-label">Overview</h2><p class="detail-desc">' + esc(rec.desc) + '</p></section>' : '') +
       (imgs.length > 1 ? '<section class="detail-section"><h2 class="section-label">Images</h2><div class="detail-gallery">' +
-        imgs.slice(1).map(im => '<img class="zoomable" src="' + im.dataUrl + '" alt="">').join('') + '</div></section>' : '') +
+        imgs.slice(1).map(src => '<img class="zoomable" src="' + src + '" alt="" onerror="this.style.display=\'none\'">').join('') + '</div></section>' : '') +
       '<div class="detail-end"></div>' +
     '</article>';
 
@@ -374,7 +393,8 @@ function openForm(rec){
   $('f-title').value = rec?.title || '';
   $('f-desc').value = rec?.desc || '';
   $('f-tags').value = (rec?.tags || []).join(', ');
-  pendingImages = rec ? rec.images.map(i => ({...i})) : [];
+  $('f-imglink').value = rec ? (rec.images || []).filter(i => i.src).map(i => i.src).join('\n') : '';
+  pendingImages = rec ? (rec.images || []).filter(i => i.dataUrl).map(i => ({...i})) : [];
   renderPreviews();
   modal.classList.add('open');
 }
@@ -392,19 +412,59 @@ function renderPreviews(){
   });
 }
 
-$('f-images').addEventListener('change', e => {
-  const files = [...e.target.files];
-  if (!files.length) return;
-  let pending = files.length;
-  files.forEach(file => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      pendingImages.push({ name: file.name, dataUrl: reader.result });
-      if (--pending === 0) renderPreviews();
+/* ===== Image shrinking: keeps the exported file small enough to upload ===== */
+function shrinkDataUrl(dataUrl, maxDim, quality){
+  return new Promise(resolve => {
+    if (dataUrl.length < 220000) return resolve(dataUrl);
+    const img = new Image();
+    img.onload = () => {
+      const longest = Math.max(img.width, img.height);
+      const scale = Math.min(1, maxDim / longest);
+      if (scale === 1 && dataUrl.length < 600000) return resolve(dataUrl);
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      resolve(canvas.toDataURL('image/jpeg', quality));
     };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+function readImageFile(file){
+  return new Promise(resolve => {
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const shrunk = await shrinkDataUrl(reader.result, 1600, 0.82);
+      resolve({ name: file.name || ('pasted-' + Date.now() + '.jpg'), dataUrl: shrunk });
+    };
+    reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
+}
+
+let toastTimer;
+function toast(msg){
+  const t = $('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 4500);
+}
+
+$('f-images').addEventListener('change', async e => {
+  const files = [...e.target.files];
   e.target.value = '';
+  if (!files.length) return;
+  const results = await Promise.all(files.map(readImageFile));
+  results.filter(Boolean).forEach(r => pendingImages.push(r));
+  renderPreviews();
 });
 
 /* Paste from clipboard (screenshots, copied images) while the form is open */
@@ -419,22 +479,18 @@ document.addEventListener('paste', e => {
   const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || '');
   if (!(typing && cd.getData('text/plain'))) e.preventDefault();
 
-  let pending = imageItems.length;
-  imageItems.forEach(it => {
-    const file = it.getAsFile();
-    if (!file){ if (--pending === 0) renderPreviews(); return; }
-    const reader = new FileReader();
-    reader.onload = () => {
-      pendingImages.push({ name: file.name || ('pasted-' + Date.now() + '.png'), dataUrl: reader.result });
-      if (--pending === 0) renderPreviews();
-    };
-    reader.onerror = () => { if (--pending === 0) renderPreviews(); };
-    reader.readAsDataURL(file);
+  Promise.all(imageItems.map(it => {
+    const f = it.getAsFile();
+    return f ? readImageFile(f) : null;
+  })).then(list => {
+    list.filter(Boolean).forEach(r => pendingImages.push(r));
+    renderPreviews();
   });
 });
 
 form.addEventListener('submit', async e => {
   e.preventDefault();
+  const links = $('f-imglink').value.split('\n').map(s => s.trim()).filter(Boolean).map(src => ({ src }));
   const rec = {
     id: editingId || String(Date.now()),
     type: 'translation',
@@ -442,7 +498,7 @@ form.addEventListener('submit', async e => {
     title: $('f-title').value.trim(),
     desc: $('f-desc').value.trim(),
     tags: $('f-tags').value.split(',').map(s => s.trim()).filter(Boolean),
-    images: pendingImages
+    images: [...links, ...pendingImages]
   };
   await storePut(rec);
   closeForm();
@@ -464,30 +520,106 @@ document.addEventListener('click', e => {
 lb.onclick = () => lb.classList.remove('open');
 
 /* ===== Export a self-contained, read-only snapshot for clients ===== */
-$('btn-export').onclick = () => {
-  const json = JSON.stringify(state.records).replace(/</g, '\\u003c');
-  const clone = document.documentElement.cloneNode(true);
+$('btn-export').onclick = async () => {
+  const btn = $('btn-export');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Preparing…';
+  try {
+    // Re-compress every image so the final file stays small
+    const records = [];
+    let embedded = 0;
+    for (const rec of state.records){
+      const imgs = [];
+      for (const im of (rec.images || [])){
+        if (im.src){ imgs.push({ src: im.src }); continue; }
+        embedded++;
+        imgs.push({ name: im.name, dataUrl: await shrinkDataUrl(im.dataUrl, 1600, 0.8) });
+      }
+      records.push({ ...rec, images: imgs });
+    }
 
-  clone.classList.add('exported');
-  clone.querySelector('#embedded-data').textContent = json;
+    const json = JSON.stringify(records).replace(/</g, '\\u003c');
+    const clone = document.documentElement.cloneNode(true);
 
-  // Reset to list view inside the snapshot
-  const lv = clone.querySelector('#list-view');
-  const dv = clone.querySelector('#detail-view');
-  if (lv) lv.style.display = 'block';
-  if (dv){ dv.style.display = 'none'; dv.innerHTML = ''; }
-  const bodyCls = clone.querySelector('body');
-  if (bodyCls) bodyCls.classList.remove('in-detail');
-  clone.querySelector('#modal')?.classList.remove('open');
+    clone.classList.add('exported');
+    clone.querySelector('#embedded-data').textContent = json;
 
-  const html = '<!DOCTYPE html>\n' + clone.outerHTML;
-  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    // Reset to list view inside the snapshot
+    const lv = clone.querySelector('#list-view');
+    const dv = clone.querySelector('#detail-view');
+    if (lv) lv.style.display = 'block';
+    if (dv){ dv.style.display = 'none'; dv.innerHTML = ''; }
+    const bodyCls = clone.querySelector('body');
+    if (bodyCls) bodyCls.classList.remove('in-detail');
+    clone.querySelector('#modal')?.classList.remove('open');
+    clone.querySelector('#toast')?.classList.remove('show');
+
+    const html = '<!DOCTYPE html>\n' + clone.outerHTML;
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'index.html';
+    a.click();
+    URL.revokeObjectURL(a.href);
+
+    const mb = (blob.size / 1048576).toFixed(2);
+    let msg = mb + ' MB saved as index.html';
+    if (embedded) msg += ' — ' + embedded + ' image(s) still embedded; Restore backup-fixed.json first to switch them to images/ paths';
+    else if (blob.size > 24 * 1048576) msg += ' — still over GitHub’s 25 MB limit, remove a few images';
+    else msg += ' — ready to upload';
+    toast(msg);
+  } catch (err){
+    toast('Export failed: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+};
+
+/* ===== Backup / Restore (protects against cleared browser data) ===== */
+$('btn-backup').onclick = () => {
+  const payload = { app: 'translation-portfolio', version: 1, savedAt: new Date().toISOString(), records: state.records };
+  const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'portfolio-shared-' + todayISO() + '.html';
+  a.download = 'backup-' + todayISO() + '.json';
   a.click();
   URL.revokeObjectURL(a.href);
+  toast(state.records.length + ' record' + (state.records.length === 1 ? '' : 's') + ' backed up (' + Math.max(1, Math.round(blob.size / 1024)) + ' KB)');
 };
+
+$('btn-restore').onclick = () => $('f-restore').click();
+
+$('f-restore').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const records = Array.isArray(data) ? data : (data.records || []);
+    if (!Array.isArray(records) || !records.length) throw new Error('no records found in this file');
+    if (state.records.length && !confirm('Replace your ' + state.records.length + ' current record(s) with ' + records.length + ' from the backup?')) return;
+
+    await storeClear();
+    for (const rec of records){
+      await storePut({
+        id: rec.id || (String(Date.now()) + Math.random().toString(16).slice(2)),
+        type: 'translation',
+        date: rec.date || '',
+        title: rec.title || 'Untitled',
+        desc: rec.desc || '',
+        tags: Array.isArray(rec.tags) ? rec.tags : [],
+        images: Array.isArray(rec.images) ? rec.images : []
+      });
+    }
+    location.hash = '';
+    await load();
+    toast(records.length + ' record' + (records.length === 1 ? '' : 's') + ' restored');
+  } catch (err){
+    toast('Restore failed: ' + err.message);
+  }
+});
 
 /* ===== Boot ===== */
 load();
